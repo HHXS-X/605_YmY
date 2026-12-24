@@ -1,0 +1,443 @@
+// ============================================================================
+//  模块 B：光栅化与纹理
+//  负责人：________（提交前填写）
+//
+//  本文件负责：
+//    1. 帧缓冲（像素缓冲）：32 位颜色缓冲 + 浮点深度缓冲；
+//    2. 三角形填充：边函数 + 包围盒 + 像素中心采样 + top-left 规则；
+//    3. 深度测试：NDC z 越小越近；
+//    4. 背面剔除：可在 NDC 逆时针/顺时针之间切换正面；
+//    5. 透视校正插值：UV、顶点色、法线、世界坐标。
+//
+//  与 A 的接口：
+//    A 完成 MVP、透视除法、y 翻转和视口变换后，把 ScreenVertex 交给 B。
+//    B 不处理 w <= 0 的顶点，这一步应由 A 的视景体裁剪保证。
+//
+//  与 C 的接口：
+//    C 传入一个片元回调 FragmentShader，B 完成覆盖测试、深度测试和
+//    属性插值后调用它；C 在回调里做 Flat / Gouraud / Phong 光照，返回
+//    线性 RGB。B 负责打包并写入帧缓冲。
+// ============================================================================
+
+#pragma once
+
+// 独立演示时复用 texture-pipeline 里的课程数学头；合并进小组工程后
+// 如果 math.h 与 B_Rasterizer.h 在同一目录，会自动改用 "math.h"。
+#if __has_include("../texture-pipeline/math.h")
+#include "../texture-pipeline/math.h"
+#else
+#include "math.h"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <utility>
+#include <vector>
+
+namespace b {
+
+// ----------------------------------------------------------------------------
+// 颜色打包约定
+//
+// 对齐小组主工程 draw_pixels.h 的约定：
+//     uint32_t = (r << 24) | (g << 16) | (b << 8) | a
+// 即 0xRRGGBBAA。
+//
+// 注意：texture.h 内部存纹理像素时用的是 0xAABBGGRR（BGRA），但
+// Texture2D::sample() 会返回归一化的 (r,g,b,a)；片元着色器输出的是
+// 颜色值而不是纹理的存储字，所以 B 的帧缓冲统一按这里的 RGBA 打包。
+// 显示时可以直接把 fb.color.data() 传给 draw_pixels。
+// ----------------------------------------------------------------------------
+
+inline uint32_t packColor(float r, float g, float b, float a = 1.0f) {
+    const auto to8 = [](float v) -> uint32_t {
+        // 非法值按 0 处理，避免 shading 出现 NaN 时写出未定义值
+        if (!std::isfinite(v)) return 0u;
+        v = std::clamp(v, 0.0f, 1.0f);
+        return static_cast<uint32_t>(v * 255.0f + 0.5f);
+    };
+    return (to8(r) << 24) | (to8(g) << 16) | (to8(b) << 8) | to8(a);
+}
+
+inline cg::Vec3 unpackColor(uint32_t color) {
+    constexpr float inv = 1.0f / 255.0f;
+    return cg::Vec3(static_cast<float>((color >> 24) & 0xFFu) * inv,
+                    static_cast<float>((color >> 16) & 0xFFu) * inv,
+                    static_cast<float>((color >> 8) & 0xFFu) * inv);
+}
+
+// ----------------------------------------------------------------------------
+// 帧缓冲 / 像素缓冲
+//
+// color 和 depth 共用同一个线性下标：index = y * width + x。
+// 屏幕坐标原点在左上角，x 向右、y 向下。
+// depth 初始化为 +infinity；B 使用 NDC z（-1 近，+1 远），因此 z 越小越近。
+// ----------------------------------------------------------------------------
+
+struct FrameBuffer {
+    int width = 0;
+    int height = 0;
+    std::vector<uint32_t> color;  // 0xRRGGBBAA，可直接传给 draw_pixels
+    std::vector<float> depth;     // NDC z，越小越近
+
+    bool empty() const {
+        return width <= 0 || height <= 0 || color.empty() || depth.empty();
+    }
+
+    void resize(int w, int h) {
+        width = std::max(0, w);
+        height = std::max(0, h);
+        color.assign(static_cast<std::size_t>(width) * height, 0xFF000000u);
+        depth.assign(static_cast<std::size_t>(width) * height,
+                     std::numeric_limits<float>::infinity());
+    }
+
+    void clear(uint32_t clearColor = 0xFF000000u,
+               float clearDepth = std::numeric_limits<float>::infinity()) {
+        std::fill(color.begin(), color.end(), clearColor);
+        std::fill(depth.begin(), depth.end(), clearDepth);
+    }
+
+    bool contains(int x, int y) const {
+        return x >= 0 && y >= 0 && x < width && y < height;
+    }
+
+    std::size_t indexOf(int x, int y) const {
+        return static_cast<std::size_t>(y) * width + x;
+    }
+
+    // 直接写像素：不进行深度测试，也不修改深度。适合二维界面叠绘。
+    bool writePixel(int x, int y, uint32_t packed) {
+        if (!contains(x, y)) return false;
+        color[indexOf(x, y)] = packed;
+        return true;
+    }
+
+    // 光栅化器内部使用：已经完成深度测试，这里只负责写入。
+    bool writePixelRaw(int x, int y, float z, uint32_t packed) {
+        if (!contains(x, y) || !std::isfinite(z)) return false;
+        const std::size_t index = indexOf(x, y);
+        color[index] = packed;
+        depth[index] = z;
+        return true;
+    }
+
+    // 深度测试 + 写入。只有 z 严格小于当前深度时才写入。
+    bool writePixelWithDepth(int x, int y, float z, uint32_t packed) {
+        if (!contains(x, y) || !std::isfinite(z)) return false;
+        const std::size_t index = indexOf(x, y);
+        if (!(z < depth[index])) return false;
+        color[index] = packed;
+        depth[index] = z;
+        return true;
+    }
+};
+
+// ----------------------------------------------------------------------------
+// 顶点与片元
+//
+// ScreenVertex 是 A 交给 B 的屏幕空间顶点。A 需要保证：
+//     x = (ndc.x * 0.5 + 0.5) * width
+//     y = (0.5 - ndc.y * 0.5) * height     （窗口左上角为原点）
+//     z = ndc.z                             （越小越近）
+//     invW = 1 / clip.w
+// 并保留原始的 uv / color / normal / worldPos，供 B 做透视校正插值。
+// ----------------------------------------------------------------------------
+
+struct ScreenVertex {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float invW = 1.0f;
+
+    cg::Vec2 uv;
+    cg::Vec3 color = cg::Vec3(1.0f, 1.0f, 1.0f);
+    cg::Vec3 normal = cg::Vec3(0.0f, 0.0f, 1.0f);
+    cg::Vec3 worldPos;
+};
+
+struct Fragment {
+    int x = 0;
+    int y = 0;
+    float z = 0.0f;       // NDC 深度
+    float invW = 1.0f;    // 屏幕空间插值出的 1/w
+    float w0 = 0.0f;      // 重心坐标，便于调试
+    float w1 = 0.0f;
+    float w2 = 0.0f;
+
+    cg::Vec2 uv;
+    cg::Vec3 color = cg::Vec3(1.0f, 1.0f, 1.0f);
+    cg::Vec3 normal = cg::Vec3(0.0f, 0.0f, 1.0f);
+    cg::Vec3 worldPos;
+};
+
+enum class CullMode {
+    None,
+    Back,
+    Front
+};
+
+enum class FrontFace {
+    // 与 OpenGL 默认一致：NDC（y 向上）中逆时针为正面。
+    // 经过 y 翻转的屏幕空间里，正面三角形的有符号面积为负。
+    NDC_CCW,
+    NDC_CW
+};
+
+struct RasterOptions {
+    CullMode cullMode = CullMode::Back;
+    FrontFace frontFace = FrontFace::NDC_CCW;
+    bool depthTest = true;
+};
+
+struct RasterStats {
+    long long triangles = 0;   // 传入的三角形数
+    long long culled = 0;      // 背面剔除掉的三角形数
+    long long degenerate = 0;  // 退化（面积为零）三角形数
+    long long covered = 0;     // 通过覆盖测试的片元数
+    long long fragments = 0;   // 通过深度测试并写入的片元数
+
+    RasterStats& operator+=(const RasterStats& other) {
+        triangles += other.triangles;
+        culled += other.culled;
+        degenerate += other.degenerate;
+        covered += other.covered;
+        fragments += other.fragments;
+        return *this;
+    }
+};
+
+// ----------------------------------------------------------------------------
+// 边函数
+//
+// edge(a, b, p) = (b-a) × (p-a)
+// 对规则：面积 = edge(a,b,c) > 0 的三角形，当三条边的 edge 都 >= 0 时，
+// 像素中心 p 位于三角形内部。像素中心采样点固定为 (x+0.5, y+0.5)。
+// ----------------------------------------------------------------------------
+
+inline double edgeFunction(double ax, double ay,
+                           double bx, double by,
+                           double px, double py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+inline double triangleSignedArea(const ScreenVertex& a,
+                                 const ScreenVertex& b,
+                                 const ScreenVertex& c) {
+    return edgeFunction(a.x, a.y, b.x, b.y, c.x, c.y);
+}
+
+// top-left 规则：
+// 屏幕 y 向下、并已保证三角形有符号面积为正时，
+// “向上”的边（by < ay）以及“向右”的水平边属于 top-left。
+// 在共享边上的像素只归其中一个三角形，避免透明混合时被画两次或出现裂缝。
+inline bool isTopLeftEdge(const ScreenVertex& a, const ScreenVertex& b) {
+    return (b.y < a.y) || (b.y == a.y && b.x > a.x);
+}
+
+// ----------------------------------------------------------------------------
+// 三角形光栅化模板
+//
+// 参数 FragmentShader 满足：
+//     cg::Vec3 shader(const Fragment& fragment);
+// 返回值是线性 RGB（0..1），B 会将它打包成 0xAABBGGRR 并写入帧缓冲。
+// ----------------------------------------------------------------------------
+
+template <typename FragmentShader>
+RasterStats rasterizeTriangle(FrameBuffer& fb,
+                              ScreenVertex v0,
+                              ScreenVertex v1,
+                              ScreenVertex v2,
+                              FragmentShader&& shader,
+                              const RasterOptions& options = RasterOptions()) {
+    RasterStats stats;
+    ++stats.triangles;
+
+    if (fb.empty()) return stats;
+
+    if (!std::isfinite(v0.x) || !std::isfinite(v0.y) ||
+        !std::isfinite(v1.x) || !std::isfinite(v1.y) ||
+        !std::isfinite(v2.x) || !std::isfinite(v2.y)) {
+        ++stats.degenerate;
+        return stats;
+    }
+
+    double signedArea = triangleSignedArea(v0, v1, v2);
+    if (std::fabs(signedArea) <= 1e-12) {
+        ++stats.degenerate;
+        return stats;
+    }
+
+    // 背面剔除必须在交换顶点、统一面积符号之前进行。
+    if (options.cullMode != CullMode::None) {
+        const bool isFront = (options.frontFace == FrontFace::NDC_CCW)
+                                 ? (signedArea < 0.0)
+                                 : (signedArea > 0.0);
+        const bool cull = (options.cullMode == CullMode::Back) ? !isFront : isFront;
+        if (cull) {
+            ++stats.culled;
+            return stats;
+        }
+    }
+
+    // 统一成正面积，这样 top-left 规则和重心坐标只按一种方向实现。
+    if (signedArea < 0.0) {
+        std::swap(v1, v2);
+        signedArea = -signedArea;
+    }
+
+    const double minXf = std::min({static_cast<double>(v0.x),
+                                   static_cast<double>(v1.x),
+                                   static_cast<double>(v2.x)});
+    const double maxXf = std::max({static_cast<double>(v0.x),
+                                   static_cast<double>(v1.x),
+                                   static_cast<double>(v2.x)});
+    const double minYf = std::min({static_cast<double>(v0.y),
+                                   static_cast<double>(v1.y),
+                                   static_cast<double>(v2.y)});
+    const double maxYf = std::max({static_cast<double>(v0.y),
+                                   static_cast<double>(v1.y),
+                                   static_cast<double>(v2.y)});
+
+    if (maxXf < 0.0 || maxYf < 0.0 ||
+        minXf >= static_cast<double>(fb.width) ||
+        minYf >= static_cast<double>(fb.height)) {
+        return stats;
+    }
+
+    // 先把坐标夹到 [0, width/height]，再转 int，避免超大坐标溢出。
+    const double bx0 = std::clamp(minXf, 0.0, static_cast<double>(fb.width));
+    const double bx1 = std::clamp(maxXf, 0.0, static_cast<double>(fb.width));
+    const double by0 = std::clamp(minYf, 0.0, static_cast<double>(fb.height));
+    const double by1 = std::clamp(maxYf, 0.0, static_cast<double>(fb.height));
+
+    const int minX = static_cast<int>(std::floor(bx0));
+    const int maxX = std::min(fb.width - 1, static_cast<int>(std::ceil(bx1)));
+    const int minY = static_cast<int>(std::floor(by0));
+    const int maxY = std::min(fb.height - 1, static_cast<int>(std::ceil(by1)));
+
+    if (minX > maxX || minY > maxY) return stats;
+
+    const bool topLeft0 = isTopLeftEdge(v1, v2);  // w0 对应的边
+    const bool topLeft1 = isTopLeftEdge(v2, v0);  // w1 对应的边
+    const bool topLeft2 = isTopLeftEdge(v0, v1);  // w2 对应的边
+
+    for (int py = minY; py <= maxY; ++py) {
+        const double sy = static_cast<double>(py) + 0.5;
+        for (int px = minX; px <= maxX; ++px) {
+            const double sx = static_cast<double>(px) + 0.5;
+
+            const double e0 = edgeFunction(v1.x, v1.y, v2.x, v2.y, sx, sy);
+            const double e1 = edgeFunction(v2.x, v2.y, v0.x, v0.y, sx, sy);
+            const double e2 = edgeFunction(v0.x, v0.y, v1.x, v1.y, sx, sy);
+
+            if (e0 < 0.0 || e1 < 0.0 || e2 < 0.0) continue;
+
+            // 落在边上的像素按 top-left 规则决定归属。
+            if ((e0 == 0.0 && !topLeft0) ||
+                (e1 == 0.0 && !topLeft1) ||
+                (e2 == 0.0 && !topLeft2)) {
+                continue;
+            }
+
+            ++stats.covered;
+
+            const double w0 = e0 / signedArea;
+            const double w1 = e1 / signedArea;
+            const double w2 = e2 / signedArea;
+
+            const float z = static_cast<float>(w0 * v0.z + w1 * v1.z + w2 * v2.z);
+            if (!std::isfinite(z)) continue;
+
+            const std::size_t index = fb.indexOf(px, py);
+            if (options.depthTest && !(z < fb.depth[index])) continue;
+
+            // 屏幕空间线性的是 1/w 与 attr/w；插值后再除以 1/w。
+            const double invW = w0 * v0.invW + w1 * v1.invW + w2 * v2.invW;
+            if (!(invW > 1e-12)) continue;
+
+            Fragment rec;
+            rec.x = px;
+            rec.y = py;
+            rec.z = z;
+            rec.invW = static_cast<float>(invW);
+            rec.w0 = static_cast<float>(w0);
+            rec.w1 = static_cast<float>(w1);
+            rec.w2 = static_cast<float>(w2);
+
+            // 透视校正插值：Σ(w_i * attr_i / w_i) / Σ(w_i / w_i)
+            const auto interp2 = [&](const cg::Vec2& a, const cg::Vec2& b,
+                                     const cg::Vec2& c) -> cg::Vec2 {
+                return cg::Vec2(
+                    static_cast<float>((w0 * a.x * v0.invW +
+                                        w1 * b.x * v1.invW +
+                                        w2 * c.x * v2.invW) / invW),
+                    static_cast<float>((w0 * a.y * v0.invW +
+                                        w1 * b.y * v1.invW +
+                                        w2 * c.y * v2.invW) / invW));
+            };
+            const auto interp3 = [&](const cg::Vec3& a, const cg::Vec3& b,
+                                     const cg::Vec3& c) -> cg::Vec3 {
+                return cg::Vec3(
+                    static_cast<float>((w0 * a.x * v0.invW +
+                                        w1 * b.x * v1.invW +
+                                        w2 * c.x * v2.invW) / invW),
+                    static_cast<float>((w0 * a.y * v0.invW +
+                                        w1 * b.y * v1.invW +
+                                        w2 * c.y * v2.invW) / invW),
+                    static_cast<float>((w0 * a.z * v0.invW +
+                                        w1 * b.z * v1.invW +
+                                        w2 * c.z * v2.invW) / invW));
+            };
+
+            rec.uv = interp2(v0.uv, v1.uv, v2.uv);
+            rec.color = interp3(v0.color, v1.color, v2.color);
+            rec.normal = interp3(v0.normal, v1.normal, v2.normal);
+            rec.worldPos = interp3(v0.worldPos, v1.worldPos, v2.worldPos);
+
+            const cg::Vec3 shaded = shader(rec);
+            const uint32_t packed = packColor(shaded.x, shaded.y, shaded.z, 1.0f);
+            if (fb.writePixelRaw(px, py, z, packed)) {
+                ++stats.fragments;
+            }
+        }
+    }
+
+    return stats;
+}
+
+// 纯色填充的便捷接口。
+inline RasterStats fillTriangle(FrameBuffer& fb,
+                                const ScreenVertex& v0,
+                                const ScreenVertex& v1,
+                                const ScreenVertex& v2,
+                                uint32_t packedColor,
+                                const RasterOptions& options = RasterOptions()) {
+    const cg::Vec3 color = unpackColor(packedColor);
+    return rasterizeTriangle(
+        fb, v0, v1, v2,
+        [color](const Fragment&) { return color; },
+        options);
+}
+
+// 按三角形列表（每 3 个顶点一个三角形）绘制，常用于 A 输出的网格。
+template <typename FragmentShader>
+RasterStats drawTriangleList(FrameBuffer& fb,
+                             const std::vector<ScreenVertex>& vertices,
+                             FragmentShader&& shader,
+                             const RasterOptions& options = RasterOptions()) {
+    RasterStats total;
+    for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+        total += rasterizeTriangle(fb,
+                                   vertices[i],
+                                   vertices[i + 1],
+                                   vertices[i + 2],
+                                   shader,
+                                   options);
+    }
+    return total;
+}
+
+} // namespace b
