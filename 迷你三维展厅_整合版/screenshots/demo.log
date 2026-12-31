@@ -1,0 +1,23 @@
+Mini 3D Gallery demo log
+project root: C:\Users\27148\Desktop\新建文件夹\迷你三维展厅_整合版
+frame: 960x720
+shadow map: 1024x1024
+shadow bias: 0.05
+
+01_hall_phong: phong, shadows on, tour t=0.000
+02-04: Flat / Gouraud / Phong and clean frame
+05: light depth map (NDC z, linearized for display)
+06: CPU ray trace direct only
+  [D][raytrace] 320x240 indirect=OFF triangles=2354 objects=18 time=0.868s primary=76800 hits=76800 shadowRays=76681 mirrorRays=0 mirrorHits=0 | center: Exhibit_Chair material=metal t=5.144 albedo=(0.508,0.643,0.673) radiance=(0.498,0.614,0.610) | shadowProbe: u=0.611 v=0.620 receiverNdc=0.885 storedNdc=0.885 receiverLinear=2.320 storedLinear=2.320 bias=0.050 shadowed=no
+07: CPU ray trace with one mirror bounce
+  [D][raytrace] 320x240 indirect=ON triangles=2354 objects=18 time=1.678s primary=76800 hits=76800 shadowRays=153344 mirrorRays=76681 mirrorHits=76677 | center: Exhibit_Chair material=metal t=5.144 albedo=(0.508,0.643,0.673) radiance=(0.502,0.618,0.616) | shadowProbe: u=0.611 v=0.620 receiverNdc=0.885 storedNdc=0.885 receiverLinear=2.320 storedLinear=2.320 bias=0.050 shadowed=no | mirrorSample origin=(-5.160,0.001,-4.943) dir=(-0.505,0.152,-0.850) hitObject=Wall_Left hitMaterial=Wall_Left t=0.079 albedo=(0.073,0.089,0.107) radiance=(0.015,0.020,0.027)
+  last RT stats: indirect ON, primary=76800, hits=76800, shadow=153344, mirror=76681/76677, seconds=1.678
+  center hit: Exhibit_Chair, t=5.144, cameraDepth(t)=5.144, lightLinearDepth=2.320
+  mirror sample: origin=(-5.160,0.001,-4.943) dir=(-0.505,0.152,-0.850) hitObject=Wall_Left t=0.079 albedo=(0.073,0.089,0.107)
+08: rear view at camera t=0.500, same Phong lighting
+09: blocker moved to (-0.35,1.25,0.15) (shadow map must be re-rendered)
+10: controls overlay
+
+last shadow map generation: 2
+saved images: 10
+center pixel: 0x090e16ff
